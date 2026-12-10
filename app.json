@@ -37,6 +37,12 @@
     ],
     "experiments": {
       "typedRoutes": false
+    },
+    "owner": "rriv97s-team",
+    "extra": {
+      "eas": {
+        "projectId": "3710ef51-34d1-446f-8c92-14e0de8d1532"
+      }
     }
   }
 }
