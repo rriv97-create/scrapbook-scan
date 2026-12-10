@@ -21,9 +21,10 @@ You need Node 22.13 or newer and the Expo Go app on your phone.
 
 ```
 npm install
-npx expo install --fix      # sets each package to the version that matches Expo SDK 58
 npx expo start
 ```
+
+Package versions are pinned to Expo SDK 58. To update later: `git pull`, `npm install`, `npx expo start -c`.
 
 Scan the QR code with Expo Go. Every package used works in Expo Go, so you don't need a development build to try it. Note that on Android, Expo Go limits access to the photo library; if "Save to Photos" fails there, make a development build (`npx eas-cli build --profile development`) or use Share.
 
