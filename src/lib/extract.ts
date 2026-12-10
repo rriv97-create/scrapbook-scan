@@ -45,18 +45,22 @@ export function saveSettings(s: Settings) {
 
 /** Quick check on a camera frame: bright, sharp and free of glare. Lets it through if unreadable. */
 export async function checkPhoto(uri: string, crop?: Crop): Promise<Verdict> {
-  const px = await readPixels(uri, 600, crop);
+  const px = await readPixels(uri, 600, crop); // turning doesn't change brightness, sharpness or glare
   if (!px) return { ok: true };
   return verdict(measure(px.width, px.height, px.data));
 }
 
-/** Keep a camera frame as a new page of the scrapbook (just the framed part). */
-export async function savePage(albumId: string, cameraUri: string, crop?: Crop): Promise<Page> {
+/**
+ * Keep a camera frame as a new page of the scrapbook: just the framed part, turned `turn`
+ * degrees clockwise so it matches what was on screen.
+ */
+export async function savePage(albumId: string, cameraUri: string, crop?: Crop, turn = 0): Promise<Page> {
   await load();
   const id = newId();
   const dest = new File(folder(albumId, 'pages'), `${id}.jpg`);
   let ctx = ImageManipulator.manipulate(cameraUri);
   if (crop) ctx = ctx.crop(crop);
+  if (turn) ctx = ctx.rotate(turn);
   const img = await ctx.renderAsync();
   const out = await img.saveAsync({ format: SaveFormat.JPEG, compress: SAVE_QUALITY });
   new File(out.uri).move(dest);
@@ -109,6 +113,20 @@ export async function cutPage(pageId: string): Promise<number> {
   addItems(made);
   patchPage(pageId, { status: 'done', why: undefined });
   return made.length;
+}
+
+/** Turn a page photo a quarter turn clockwise (when it came out sideways) and read it again. */
+export async function turnPage(pageId: string): Promise<void> {
+  const page = get().pages.find((p) => p.id === pageId);
+  if (!page) return;
+  const img = await ImageManipulator.manipulate(page.uri).rotate(90).renderAsync();
+  const out = await img.saveAsync({ format: SaveFormat.JPEG, compress: SAVE_QUALITY });
+  const dest = new File(folder(page.albumId, 'pages'), `${newId()}.jpg`); // new name so the screen refreshes
+  new File(out.uri).move(dest);
+  try { new File(page.uri).delete(); } catch {}
+  deleteItemsOfPage(pageId);
+  patchPage(pageId, { uri: dest.uri, w: out.width, h: out.height, boxes: [], status: 'finding', why: undefined });
+  startFinding();
 }
 
 // ---------- one page at a time, in the background ----------

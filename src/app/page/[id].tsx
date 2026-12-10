@@ -5,7 +5,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Button, C } from '@/components/ui';
 import { corners } from '@/lib/detect';
-import { cutPage } from '@/lib/extract';
+import { cutPage, turnPage } from '@/lib/extract';
 import { wholeRect } from '@/lib/geometry';
 import { deletePage, get, newId, patchPage, useStore, type Box } from '@/lib/store';
 
@@ -33,6 +33,7 @@ export default function PageReview() {
   const [sel, setSel] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [turning, setTurning] = useState(false);
 
   // Boxes arrive late if the page is still being read when this opens.
   useEffect(() => { if (page && !dirty) setBoxes(page.boxes); }, [page?.boxes]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -130,6 +131,18 @@ export default function PageReview() {
     setBoxes((l) => l.filter((b) => b.id !== chosen.id));
     setSel(null);
   }
+  async function turn() {
+    if (!page) return;
+    setTurning(true);
+    try {
+      setSel(null); setDirty(false);
+      await turnPage(page.id);
+    } catch {
+      Alert.alert('Couldn’t turn the page', 'Please try again.');
+    } finally {
+      setTurning(false);
+    }
+  }
   async function save() {
     if (!page) return;
     setSaving(true);
@@ -196,6 +209,7 @@ export default function PageReview() {
       <View style={{ flexDirection: 'row', gap: 8 }}>
         <Button kind="outline" title="Add a box" onPress={() => add(false)} style={{ flex: 1 }} />
         <Button kind="outline" title="Whole page" onPress={() => add(true)} style={{ flex: 1 }} />
+        <Button kind="outline" title="Turn ↻" onPress={turn} busy={turning} disabled={page.status === 'finding'} style={{ flex: 0.8 }} />
       </View>
       <Button title={keep ? `Save ${keep} item${keep === 1 ? '' : 's'}` : 'Nothing to save'} onPress={save} busy={saving} disabled={!keep || page.status === 'finding'} />
       <Button kind="quiet" title="Delete this page" onPress={removePage} />

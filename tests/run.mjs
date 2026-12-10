@@ -6,10 +6,10 @@ import { mkdirSync } from 'node:fs';
 mkdirSync('build', { recursive: true });
 execSync('tsc -p .', { stdio: 'inherit' });
 const { detectItems, corners } = await import('./build/detect.js');
-const { planCut, turnPoint } = await import('./build/geometry.js');
+const { planCut, turnPoint, unturnCrop } = await import('./build/geometry.js');
 const { frameFrom, judge, TUNING } = await import('./build/frame.js');
 const { measure, verdict } = await import('./build/quality.js');
-const { tiltFrom, levelFor } = await import('./build/tilt.js');
+const { tiltFrom, levelFor, cameraTurn, photoTurn } = await import('./build/tilt.js');
 
 let fails = 0;
 const check = (ok, label, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${extra ? '  ' + extra : ''}`); if (!ok) fails++; };
@@ -170,6 +170,36 @@ function expectItems(label, img, wants) {
       Math.abs(Math.max(...xs) - (c.originX + c.width)), Math.abs(Math.max(...ys) - (c.originY + c.height)));
   }
   check(worst <= 1.5, 'turn-then-crop lands exactly on the item', `worst ${worst.toFixed(2)} px`);
+}
+
+
+// ---------- turning camera photos to match the screen ----------
+{
+  // expo-sensors readings: about -1 g on the axis pointing up.
+  const cases = [
+    [{ x: 0, y: -1, z: 0 }, 0, 'upright'],
+    [{ x: 1, y: 0, z: 0 }, 90, 'turned clockwise (top to the right)'],
+    [{ x: 0, y: 1, z: 0 }, 180, 'upside down'],
+    [{ x: -1, y: 0, z: 0 }, 270, 'turned anticlockwise'],
+    [{ x: 0.05, y: -0.1, z: -0.99 }, null, 'flat over the page (camera keeps its last guess)'],
+    [{ x: 0, y: -0.6, z: -0.8 }, 0, 'tipped up toward you'],
+  ];
+  for (const [a, want, label] of cases) check(cameraTurn(a) === want, `camera guess: ${label}`, String(cameraTurn(a)));
+  check(photoTurn(90, 4000, 3000) === 270 && photoTurn(270, 4000, 3000) === 90, 'sideways photo turned back the right way');
+  check(photoTurn(0, 3000, 4000) === 0 && photoTurn(180, 3000, 4000) === 180, 'upright and upside-down photos');
+  check(photoTurn(0, 4000, 3000) === 270 && photoTurn(90, 3000, 4000) === 0, 'photo shape overrides a wrong guess');
+  // A crop on the turned photo maps back onto the original exactly.
+  const W = 4000, H = 3000;
+  let worst = 0;
+  for (const turn of [0, 90, 180, 270]) {
+    const c = { originX: 300, originY: 700, width: 1500, height: 2100 };
+    const o = unturnCrop(W, H, turn, c);
+    const pts = [[o.originX, o.originY], [o.originX + o.width, o.originY + o.height]].map(([x, y]) => turnPoint(W, H, turn, x, y));
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    worst = Math.max(worst, Math.abs(Math.min(...xs) - c.originX), Math.abs(Math.min(...ys) - c.originY),
+      Math.abs(Math.max(...xs) - (c.originX + c.width)), Math.abs(Math.max(...ys) - (c.originY + c.height)));
+  }
+  check(worst < 0.01, 'crop on a turned photo maps back to the original', `worst ${worst.toFixed(3)} px`);
 }
 
 // ---------- capture decisions ----------

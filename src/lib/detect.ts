@@ -43,8 +43,10 @@ export const SETTINGS = {
   MIN_AREA: 0.012,
   /** An item bigger than this is the page itself (or the table around it). */
   MAX_AREA: 0.85,
-  /** Shortest side kept, as a share of the page's short side (drops pen lines and ribbon). */
-  MIN_SIDE: 0.05,
+  /** Shortest side kept, as a share of the page's short side (drops pen lines, ribbon, slivers). */
+  MIN_SIDE: 0.08,
+  /** Within this share of the frame's short side from its edge counts as cut off by the frame. */
+  EDGE_NEAR: 0.02,
   /** Items filling their rectangle at least this well, away from the edge, are saved without a look. */
   SURE_FILL: 0.82,
   /** Below this the shape is too irregular to trust at all. */
@@ -59,6 +61,10 @@ export const SETTINGS = {
   SURFACE_COLOUR: 0.15,
   /** A straight line at least this long (share of the page's short side) is the side of a photo. */
   LINE_MIN: 0.25,
+  /** Brightness spread (0–255) inside a rectangle that means a picture rather than blank paper. */
+  PICTURE_SPREAD: 16,
+  /** A shape longer than this for its width is more than one print (single prints are 1:1 to 1:1.6). */
+  PRINT_LONGEST: 1.75,
   /** Radius for cutting thin bridges between filled-in shapes. */
   CUT_R: 0.009,
   /** A shape filling its rectangle less than this is several things touching: split it. */
@@ -408,7 +414,7 @@ function peel(p: Patch, w: number, angles: number[], minArea: number, minSide: n
 }
 
 /** Colours the page might be: the commonest smooth colours (paper is smooth; photos and stone aren't). */
-export function pageCandidates(img: Img, max = 3): { rgb: [number, number, number]; spread: number }[] {
+export function pageCandidates(img: Img, max = 4): { rgb: [number, number, number]; spread: number }[] {
   const { width: w, height: h, data } = img;
   const ring = Math.max(1, Math.round(Math.min(w, h) * 0.06));
   const bins = new Float64Array(512);
@@ -449,7 +455,9 @@ export function detectItems(img: Img): Detection {
   let best: { d: Detection; score: number } | null = null;
   for (const c of pageCandidates(img)) {
     const d = detectWith(img, c.rgb, c.spread);
-    const score = d.items.reduce((s, f) => s + f.w * f.h * (f.partial ? 0.1 : f.sure ? 1 : 0.5), 0);
+    // Several separate photo-sized boxes beat one giant box round everything (the square root
+    // makes five 100×100 photos count for more than one 250×200 blob).
+    const score = d.items.reduce((s, f) => s + Math.sqrt(f.w * f.h) * (f.partial ? 0.1 : f.sure ? 1 : 0.6), 0);
     if (!best || score > best.score) best = { d, score };
   }
   return best!.d;
@@ -525,6 +533,29 @@ export function ignoreSurface(colour: Uint8Array, edges: Uint8Array, w: number, 
   }
 }
 
+/**
+ * Is there a picture inside this rectangle, or just blank paper? Measured as the spread of
+ * brightness and colour over a grid of points, away from its edges.
+ */
+export function hasPicture(img: Img, r: RotRect): boolean {
+  const { width: w, height: h, data } = img;
+  const t = (r.angle * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
+  const n = 16;
+  let sL = 0, qL = 0, sA = 0, qA = 0, sB = 0, qB = 0, k = 0;
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+    const u = ((i + 0.5) / n - 0.5) * r.w * 0.8, v = ((j + 0.5) / n - 0.5) * r.h * 0.8;
+    const x = Math.round(r.cx + u * c - v * s), y = Math.round(r.cy + u * s + v * c);
+    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+    const q = (y * w + x) * 4;
+    const L = 0.299 * data[q] + 0.587 * data[q + 1] + 0.114 * data[q + 2];
+    const A = data[q] - data[q + 1], B = 0.5 * (data[q] + data[q + 1]) - data[q + 2];
+    sL += L; qL += L * L; sA += A; qA += A * A; sB += B; qB += B * B; k++;
+  }
+  if (k < 8) return false;
+  const sd = (s1: number, s2: number) => Math.sqrt(Math.max(0, s2 / k - (s1 / k) ** 2));
+  return sd(sL, qL) >= SETTINGS.PICTURE_SPREAD || Math.hypot(sd(sA, qA), sd(sB, qB)) >= SETTINGS.PICTURE_SPREAD * 0.7;
+}
+
 /** Solid shapes for the things on the page: mask, outlines filled in, thin bridges cut. */
 export function itemShapes(img: Img, page: [number, number, number], spread: number): { m: Uint8Array; edges: Uint8Array } {
   const { width: w, height: h } = img;
@@ -568,9 +599,10 @@ export function detectWith(img: Img, page: [number, number, number], spread: num
   let lines: Uint8Array | null = null; // straight sides, found only if needed
 
   const found: Found[] = [];
-  const near = 1.5; // within this many pixels of the frame counts as cut off
+  const near = Math.max(1.5, short * S.EDGE_NEAR); // this close to the frame counts as cut off
   const offEdge = (r: RotRect) => corners(r).some(([x, y]) => x < near || y < near || x > w - near || y > h - near);
   const touchesFrame = (p: Patch) => p.xMin === 0 || p.yMin === 0 || p.xMax === w - 1 || p.yMax === h - 1;
+  let doubtful = false; // set while looking at pieces cut out of stacked photos
   const take = (patch: Patch): void => {
     const { pix, count, xMin, yMin, xMax, yMax } = patch;
     const { solid } = solidGrid(patch, w);
@@ -600,7 +632,7 @@ export function detectWith(img: Img, page: [number, number, number], spread: num
         r = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0, h: b.y1 - b.y0, angle: 0 };
       }
       const partial = offEdge(r) || (xMin === 0 && yMin === 0 && xMax === w - 1 && yMax === h - 1);
-      found.push({ ...r, fill, partial, sure: !partial && fill >= S.SURE_FILL && trimmed < S.TRIM_SURE });
+      found.push({ ...r, fill, partial, sure: !doubtful && !partial && fill >= S.SURE_FILL && trimmed < S.TRIM_SURE });
       return;
     }
 
@@ -613,25 +645,37 @@ export function detectWith(img: Img, page: [number, number, number], spread: num
       const q = Math.abs(q0.angle) < S.SNAP_DEG ? { ...q0, angle: 0 } : q0;
       if (q.w * q.h > N * S.MAX_AREA) return;
       const partial = offEdge(q) || q.w * q.h < mainArea * S.PEEL_KEEP;
-      found.push({ ...q, fill: 1, partial, sure: !partial && q.w * q.h >= N * S.PEEL_SURE });
+      found.push({ ...q, fill: 1, partial, sure: !doubtful && !partial && q.w * q.h >= N * S.PEEL_SURE });
     }
   };
   for (const patch of patchesOf(m, w, h, minArea * 0.5)) {
-    if (!touchesFrame(patch)) { take(patch); continue; }
-    // Runs off the frame: probably the photo being scanned joined to its neighbours in the next
-    // sleeves. Cut it along the photos' straight sides and look at the pieces one by one.
+    const bw = patch.xMax - patch.xMin + 1, bh = patch.yMax - patch.yMin + 1;
+    const tooLong = Math.max(bw, bh) / Math.min(bw, bh) > S.PRINT_LONGEST;
+    if (!touchesFrame(patch) && !tooLong) { take(patch); continue; }
+    // Runs off the frame (the photo being scanned joined to its neighbours in the next sleeves),
+    // or too long to be one print (photos stacked with no gap): cut it along the photos' straight
+    // sides and look at the pieces one by one.
     lines ??= straightLines(edges, w, h, Math.round(short * S.LINE_MIN));
     const piece = new Uint8Array(N);
     for (let k = 0; k < patch.count; k++) if (!lines[patch.pix[k]]) piece[patch.pix[k]] = 1;
     const pieces = patchesOf(dilate(erode(piece, w, h, 1), w, h, 1), w, h, minArea * 0.5);
     if (pieces.length <= 1) { take(patch); continue; }
+    // Pieces of photos stacked with no gap can be cut in the wrong place: always worth a look.
+    doubtful = tooLong && !touchesFrame(patch);
+    const before = found.length;
     for (const q of pieces) take(q);
+    doubtful = false;
+    // One whole photo cut free of its surroundings is fine; several cut from one shape may have
+    // been cut in the wrong place, so they all get a look.
+    const cut = found.slice(before).filter((f) => !f.partial);
+    if (cut.length > 1) for (const f of cut) f.sure = false;
   }
 
   // Something lying on top of a photo (a sticker) belongs to the photo: keep only the bigger one.
+  // Blank paper (an empty sleeve, the page itself picked up as a shape) isn't an item at all.
   found.sort((a, b) => b.w * b.h - a.w * a.h);
   const items: Found[] = [];
-  for (const f of found) if (!items.some((k) => insideShare(f, k) > 0.8)) items.push(f);
+  for (const f of found) if (hasPicture(img, f) && !items.some((k) => insideShare(f, k) > 0.8)) items.push(f);
   // Reading order: top to bottom, then left to right within a row.
   items.sort((a, b) => (Math.abs(a.cy - b.cy) < Math.min(a.h, b.h) / 2 ? a.cx - b.cx : a.cy - b.cy));
 

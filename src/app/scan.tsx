@@ -10,10 +10,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, C } from '@/components/ui';
 import { checkPhoto, loadSettings, savePage, saveSettings, type Settings } from '@/lib/extract';
 import { frameFrom, judge, TUNING, type Frame, type Seen, type Watch } from '@/lib/frame';
-import type { Crop } from '@/lib/geometry';
+import { unturnCrop, type Crop } from '@/lib/geometry';
 import { readPixels } from '@/lib/pixels';
 import { useStore } from '@/lib/store';
-import { levelFor, shakeStep, tiltFrom, type Accel, type Edge, type Level, type Tilt } from '@/lib/tilt';
+import { cameraTurn, levelFor, photoTurn, shakeStep, tiltFrom, type Accel, type Edge, type Level, type Tilt } from '@/lib/tilt';
 
 // The scanning screen, adapted from the catalog mode kit: a guide frame, the tilt guide, and a
 // capture loop that takes each new page hands-free once it's square, steady and sharp.
@@ -72,8 +72,8 @@ function cropFor(pic: { width: number; height: number }, box: Box, screen: { wid
   return { originX: Math.round(x), originY: Math.round(y), width: Math.round(w), height: Math.round(h) };
 }
 
-async function readFrame(uri: string, crop?: Crop): Promise<Frame | null> {
-  const px = await readPixels(uri, FRAME_WIDTH, crop);
+async function readFrame(uri: string, crop?: Crop, turn = 0): Promise<Frame | null> {
+  const px = await readPixels(uri, FRAME_WIDTH, crop, turn);
   return px ? frameFrom(px.width, px.height, px.data) : null;
 }
 
@@ -100,6 +100,9 @@ export default function Scan() {
   const [sessionIds, setSessionIds] = useState<string[]>([]);
   const tiltRef = useRef<Tilt | null>(null);
   const shakeRef = useRef(0);
+  // Which way the camera thinks the phone is held. Android turns each photo by this, and keeps its
+  // last guess while the phone lies flat, so photos can come out sideways or upside down.
+  const cameraGuess = useRef<0 | 90 | 180 | 270>(0);
   const [sense, setSense] = useState<{ tilt: Tilt | null; shake: number }>({ tilt: null, shake: 0 });
   const flashAnim = useRef(new Animated.Value(0)).current;
   const popAnim = useRef(new Animated.Value(1)).current;
@@ -146,6 +149,8 @@ export default function Scan() {
       Accelerometer.setUpdateInterval(80);
       sub = Accelerometer.addListener((a) => {
         shakeRef.current = shakeStep(prev, a, shakeRef.current);
+        const guess = cameraTurn(a);
+        if (guess !== null) cameraGuess.current = guess;
         prev = a;
         const t = tiltFrom(a);
         tiltRef.current = t;
@@ -183,18 +188,26 @@ export default function Scan() {
       while (on) {
         let uri: string | null = null;
         let crop: Crop | undefined;
+        let turn: 0 | 90 | 180 | 270 = 0;
         try {
           // Every frame is full quality, so the one that passes all checks is the one kept.
           const pic = await cam.current?.takePictureAsync({ quality: 1, shutterSound: false });
           uri = pic?.uri ?? null;
-          if (pic && guideBox.current) crop = cropFor(pic, guideBox.current, screenRef.current);
+          if (pic) {
+            // Turn it to match the screen, find the guide frame on the turned photo, then move
+            // that crop back onto the photo as taken: cut first, turn the small piece after.
+            turn = photoTurn(cameraGuess.current, pic.width, pic.height);
+            const upright = turn % 180 ? { width: pic.height, height: pic.width } : { width: pic.width, height: pic.height };
+            const onScreen = guideBox.current ? cropFor(upright, guideBox.current, screenRef.current) : undefined;
+            crop = onScreen ? unturnCrop(pic.width, pic.height, turn, onScreen) : undefined;
+          }
         } catch {
           await wait(400);
           continue;
         }
         if (!uri) { await wait(400); continue; }
         try {
-          const f = on ? await readFrame(uri, crop) : null;
+          const f = on ? await readFrame(uri, crop, turn) : null;
           if (f) {
             const j = judge(watch, f);
             watch.prev = f;
@@ -209,7 +222,7 @@ export default function Scan() {
                   recent.current = [f, ...recent.current].slice(0, TUNING.REMEMBER);
                   watch.recent = recent.current;
                   lastAt.current = watch.lastAt = Date.now();
-                  const page = await savePage(album, uri, crop);
+                  const page = await savePage(album, uri, crop, turn);
                   uri = null; // moved into the scrapbook, don't delete
                   setSessionIds((ids) => [page.id, ...ids]);
                   setHint(null);

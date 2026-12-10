@@ -45,3 +45,17 @@ export function planCut(W: number, H: number, r: RotRect, pad = 0.01): CutPlan {
 export function wholeRect(W: number, H: number): RotRect {
   return { cx: W / 2, cy: H / 2, w: W, h: H, angle: 0 };
 }
+
+/**
+ * A crop given on a photo turned by `turn` (a multiple of 90° clockwise), moved back onto the
+ * original W×H photo, so the cut can be made first and the small piece turned afterwards.
+ */
+export function unturnCrop(W: number, H: number, turn: 0 | 90 | 180 | 270, c: Crop): Crop {
+  const { originX: x, originY: y, width: w, height: h } = c;
+  switch (turn) {
+    case 90: return { originX: y, originY: H - x - w, width: h, height: w };
+    case 180: return { originX: W - x - w, originY: H - y - h, width: w, height: h };
+    case 270: return { originX: W - y - h, originY: x, width: h, height: w };
+    default: return c;
+  }
+}

@@ -73,3 +73,31 @@ export function levelFor(t: Tilt, shake: number): Level {
   if (t.angle > SQUARE_WITHIN || shake > STEADY_BELOW) return 'amber';
   return 'green';
 }
+
+/**
+ * Which way Android's camera thinks the phone is turned when it takes a photo: 0, 90, 180 or 270
+ * degrees clockwise from upright portrait, or null when the phone is too flat to tell (the camera
+ * then keeps its last guess). This repeats Android's OrientationEventListener rule, which
+ * expo-camera uses to turn each photo. `a` uses expo-sensors' convention: about −1 g on the axis
+ * pointing up (upright portrait reads y ≈ −1).
+ */
+export function cameraTurn(a: Accel): 0 | 90 | 180 | 270 | null {
+  const X = a.x, Y = a.y, Z = a.z;
+  if ((X * X + Y * Y) * 4 < Z * Z) return null;
+  let o = 90 - Math.round(Math.atan2(-Y, X) * DEG);
+  o = ((o % 360) + 360) % 360;
+  return o >= 45 && o < 135 ? 90 : o >= 135 && o < 225 ? 180 : o >= 225 && o < 315 ? 270 : 0;
+}
+
+/**
+ * How far to turn a photo (degrees clockwise) so it matches the portrait screen, given the
+ * camera's guess and the photo's size. A tall photo can't have been turned sideways, and a wide
+ * one must have been, whatever the guess says.
+ */
+export function photoTurn(guess: 0 | 90 | 180 | 270, width: number, height: number): 0 | 90 | 180 | 270 {
+  let g = guess;
+  const wide = width > height;
+  if (wide && (g === 0 || g === 180)) g = 90;
+  if (!wide && (g === 90 || g === 270)) g = 0;
+  return ((360 - g) % 360) as 0 | 90 | 180 | 270;
+}

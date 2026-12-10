@@ -27,6 +27,17 @@ npx expo start
 
 Scan the QR code with Expo Go. Every package used works in Expo Go, so you don't need a development build to try it. Note that on Android, Expo Go limits access to the photo library; if "Save to Photos" fails there, make a development build (`npx eas-cli build --profile development`) or use Share.
 
+### One photo or the whole page?
+
+Both work:
+
+- **One photo at a time (fastest, fully automatic):** fill most of the frame with one photo, with
+  all four of its edges inside the frame. It's cut out and saved with no extra taps; the
+  neighbouring photos cut off at the frame edge are skipped.
+- **The whole page:** fit the page inside the frame. Each photo on it is boxed for you, and the
+  page waits on the check screen so you can glance at the boxes and tap Save. Photos that touch
+  each other are hard to split perfectly, so the app asks rather than guessing.
+
 ### Tips for the best photos
 
 - Use even daylight or two lamps at the sides. Avoid a single overhead light, which glares off glossy prints.
