@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import { FlatList, Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,6 +8,7 @@ import { addAlbum, useStore } from '@/lib/store';
 
 /** Home: your scrapbooks, and starting a new one. */
 export default function Home() {
+  const router = useRouter();
   const insets = useSafeAreaInsets();
   const { albums, pages, items } = useStore();
   const [naming, setNaming] = useState(false);

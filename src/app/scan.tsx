@@ -1,8 +1,9 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { File } from 'expo-file-system';
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { useRouter, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Accelerometer } from 'expo-sensors';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ViewInstance } from 'react-native';
 import { Animated, AppState, Easing, Image, Linking, Pressable, StyleSheet, Text, Vibration, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -77,6 +78,7 @@ async function readFrame(uri: string, crop?: Crop): Promise<Frame | null> {
 }
 
 export default function Scan() {
+  const router = useRouter();
   const { album } = useLocalSearchParams<{ album: string }>();
   const insets = useSafeAreaInsets();
   const [perm, requestPerm] = useCameraPermissions();
@@ -107,7 +109,7 @@ export default function Scan() {
   const screen = useWindowDimensions();
   const screenRef = useRef(screen);
   useEffect(() => { screenRef.current = screen; }, [screen]);
-  const guideRef = useRef<View>(null);
+  const guideRef = useRef<ViewInstance>(null);
   const guideBox = useRef<Box | null>(null);
   const measureGuide = () => guideRef.current?.measureInWindow((x, y, width, height) => { guideBox.current = { x, y, width, height }; });
   const squareRef = useRef(true);

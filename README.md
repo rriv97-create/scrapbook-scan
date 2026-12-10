@@ -17,11 +17,11 @@ Built with Expo (React Native) on top of the **catalog mode ("quick scan") kit**
 
 ## Run it
 
-You need Node 22 or newer and the Expo Go app on your phone.
+You need Node 22.13 or newer and the Expo Go app on your phone.
 
 ```
 npm install
-npx expo install --fix      # sets each package to the version that matches Expo SDK 57
+npx expo install --fix      # sets each package to the version that matches Expo SDK 58
 npx expo start
 ```
 

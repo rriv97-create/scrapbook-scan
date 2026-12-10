@@ -17,6 +17,7 @@ export default function Root() {
         screenOptions={{
           headerStyle: { backgroundColor: C.paper },
           headerShadowVisible: false,
+          headerTransparent: false, // SDK 58 makes it see-through on iOS 26+ by default
           headerTintColor: C.ink,
           headerTitleStyle: { fontWeight: '800' },
           contentStyle: { backgroundColor: C.paper },
