@@ -21,7 +21,16 @@ export default function ItemScreen() {
   const [busy, setBusy] = useState<string | null>(null);
   useEffect(() => { if (item) setCaption(item.caption); }, [item?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!item) return <View style={{ flex: 1, backgroundColor: C.paper }} />;
+  if (!item) {
+    // Gone: deleted, or replaced when its page was cut again.
+    return (
+      <View style={{ flex: 1, backgroundColor: C.paper, padding: 24, gap: 14, justifyContent: 'center' }}>
+        <Text style={{ color: C.ink, fontSize: 18, fontWeight: '800', textAlign: 'center' }}>This photo has been replaced</Text>
+        <Text style={{ color: C.muted, textAlign: 'center', lineHeight: 20 }}>Its page was saved again, so the new cut is in the scrapbook.</Text>
+        <Button title="Back to the scrapbook" onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))} />
+      </View>
+    );
+  }
   const album = albums.find((a) => a.id === item.albumId);
   const page = pages.find((p) => p.id === item.pageId);
   const k = Math.min((width - 32) / item.w, (height * 0.55) / item.h);

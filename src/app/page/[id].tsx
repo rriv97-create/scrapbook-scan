@@ -153,15 +153,19 @@ export default function PageReview() {
       const next = get().pages.filter((p) => p.albumId === page.albumId && (p.status === 'check' || p.status === 'ready') && p.id !== page.id).sort((a, b) => a.n - b.n)[0];
       if (n === 0 && keep > 0) Alert.alert('Couldn’t save', 'The items couldn’t be cut out. Try again.');
       else if (next) router.replace(`/page/${next.id}`);
-      else router.back();
+      else backToAlbum(page.albumId);
     } finally {
       setSaving(false);
     }
   }
+  /** Back to the scrapbook (where the new photos are), not to a photo that was just replaced. */
+  function backToAlbum(albumId: string) {
+    try { router.dismissTo(`/album/${albumId}`); } catch { router.replace(`/album/${albumId}`); }
+  }
   function removePage() {
     Alert.alert(`Delete page ${page!.n}?`, cutAlready ? `Its photo and the ${cutAlready} item${cutAlready === 1 ? '' : 's'} cut from it are deleted.` : 'Its photo is deleted.', [
       { text: 'Keep', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => { deletePage(page!.id, true); router.back(); } },
+      { text: 'Delete', style: 'destructive', onPress: () => { const a = page!.albumId; deletePage(page!.id, true); backToAlbum(a); } },
     ]);
   }
 
