@@ -73,7 +73,8 @@ export async function findOn(page: Page): Promise<void> {
   if (!px) { patchPage(page.id, { status: 'check', why: 'Couldn’t read this page. Mark the items by hand.', boxes: [] }); return; }
   const d = detectItems(px);
   const sx = page.w / px.width, sy = page.h / px.height;
-  const boxes: Box[] = d.items.map((f) => ({ ...scaleRect(f, sx, sy), id: newId(), on: true, sure: f.sure }));
+  // Photos cut off at the edge (the neighbours) are shown but switched off.
+  const boxes: Box[] = d.items.map((f) => ({ ...scaleRect(f, sx, sy), id: newId(), on: !f.partial, sure: f.sure }));
   patchPage(page.id, { status: d.status, why: d.why || undefined, boxes });
   if (d.status === 'ready' && settings.autoCut) await cutPage(page.id);
 }

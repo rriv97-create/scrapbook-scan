@@ -64,13 +64,14 @@ const near = (f, want, tol = { c: 5, s: 0.06, a: 1.5 }) =>
   Math.hypot(f.cx - want.cx, f.cy - want.cy) <= tol.c
   && Math.abs(f.w - want.w) / want.w <= tol.s && Math.abs(f.h - want.h) / want.h <= tol.s
   && Math.abs(f.angle - (want.angle ?? 0)) <= tol.a;
-const show = (d) => d.items.map((f) => `(${f.cx.toFixed(0)},${f.cy.toFixed(0)} ${f.w.toFixed(0)}x${f.h.toFixed(0)} ${f.angle.toFixed(1)}° fill ${f.fill.toFixed(2)}${f.sure ? '' : ' ?'})`).join(' ');
+const show = (d) => d.items.map((f) => `(${f.cx.toFixed(0)},${f.cy.toFixed(0)} ${f.w.toFixed(0)}x${f.h.toFixed(0)} ${f.angle.toFixed(1)}° fill ${f.fill.toFixed(2)}${f.sure ? '' : ' ?'}${f.partial ? ' skip' : ''})`).join(' ');
 function expectItems(label, img, wants) {
   const t0 = performance.now();
   const d = detectItems(img);
   const ms = (performance.now() - t0).toFixed(0);
-  const matched = wants.every((w) => d.items.some((f) => near(f, w)));
-  check(d.items.length === wants.length && matched, label, `${d.status} ${ms}ms ${show(d)}`);
+  const whole = d.items.filter((f) => !f.partial);
+  const matched = wants.every((w) => whole.some((f) => near(f, w)));
+  check(whole.length === wants.length && matched, label, `${d.status} ${ms}ms ${show(d)}`);
   return d;
 }
 
@@ -99,7 +100,7 @@ function expectItems(label, img, wants) {
 // 3. A blank page: nothing to cut out, so it asks.
 {
   const d = detectItems(page(400, 520, [230, 225, 210]));
-  check(d.items.length === 0 && d.status === 'check', 'blank page asks instead of guessing', d.why);
+  check(d.items.filter((f) => !f.partial).length === 0 && d.status === 'check', 'blank page asks instead of guessing', d.why);
 }
 // 4. Table showing round the page.
 {
@@ -127,12 +128,31 @@ function expectItems(label, img, wants) {
   photo(img, { cx: 300, cy: 330, w: 50, h: 50, tone: [220, 40, 40] });
   expectItems('sticker on a photo stays part of it', img, want);
 }
+// 7a. Like a real album page: stone table along the top touching the photo, and neighbouring
+//     photos cut off at the bottom and right, in the next sleeves along. Keep just the main one.
+{
+  const img = page(400, 400, [200, 198, 192], { light: 8, noise: 5 });
+  // Stone: about the page's own colour, but busy.
+  for (let y = 0; y < 120; y++) for (let x = 0; x < 400; x++) {
+    const j = (y * 400 + x) * 4;
+    const v = 190 + 45 * Math.sin(x * 0.9 + Math.sin(y * 0.7) * 3) * Math.cos(y * 1.3 + x * 0.2) + (rand() - 0.5) * 40;
+    img.data[j] = v; img.data[j + 1] = v - 3; img.data[j + 2] = v - 8;
+  }
+  const main = { cx: 195, cy: 230, w: 290, h: 220, angle: 0 };
+  photo(img, { cx: 195, cy: 376, w: 270, h: 60, tone: [40, 40, 50] });   // cut off at the bottom, 6 px below
+  photo(img, { cx: 381, cy: 330, w: 70, h: 160, tone: [170, 150, 120] }); // cut off at the right, 6 px across
+  photo(img, { ...main, tone: [120, 140, 190] });
+  if (process.env.DUMP) (await import('node:fs')).writeFileSync('build/case7a.rgba', img.data);
+  const d = expectItems('main photo picked out from table and neighbours', img, [main]);
+  check(d.status === 'ready', 'main photo saved without asking', d.why);
+}
 // 7. Striped paper: may not separate, but must not save a wrong crop silently.
 {
   const img = page(400, 520, [200, 215, 235], { stripes: { every: 12, shift: -40 } });
   photo(img, { cx: 200, cy: 260, w: 200, h: 160, angle: 4 });
   const d = detectItems(img);
-  const right = d.items.length === 1 && near(d.items[0], { cx: 200, cy: 260, w: 200, h: 160, angle: 4 });
+  const wh = d.items.filter((f) => !f.partial);
+  const right = wh.length === 1 && near(wh[0], { cx: 200, cy: 260, w: 200, h: 160, angle: 4 });
   check(right || d.status === 'check', 'striped paper: right, or asks', `${d.status} ${show(d)}`);
 }
 

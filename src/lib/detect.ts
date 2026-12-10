@@ -24,6 +24,9 @@ export type Found = RotRect & {
   fill: number;
   /** Clear enough to save without a look. */
   sure: boolean;
+  /** Cut off by the edge of the photo (a neighbouring photo, the table), or a small piece split off
+   *  the main photo. Shown but skipped by default. */
+  partial: boolean;
 };
 export type Detection = {
   items: Found[];
@@ -46,10 +49,24 @@ export const SETTINGS = {
   SURE_FILL: 0.82,
   /** Below this the shape is too irregular to trust at all. */
   MIN_FILL: 0.4,
-  /** Gap-closing radius. */
-  CLOSE_R: 0.012,
-  /** Speck-removing radius. */
-  OPEN_R: 0.006,
+  /** Radius for mending breaks in outlines. Small, so photos in neighbouring sleeves stay apart. */
+  CLOSE_R: 0.004,
+  /** Speck- and pen-stroke-removing radius (colour mask only). */
+  OPEN_R: 0.005,
+  /** Busy surface (table, carpet): window radius, share of edge pixels above, share of colour pixels below. */
+  SURFACE_R: 0.008,
+  SURFACE_EDGES: 0.25,
+  SURFACE_COLOUR: 0.15,
+  /** A straight line at least this long (share of the page's short side) is the side of a photo. */
+  LINE_MIN: 0.25,
+  /** Radius for cutting thin bridges between filled-in shapes. */
+  CUT_R: 0.009,
+  /** A shape filling its rectangle less than this is several things touching: split it. */
+  SPLIT_BELOW: 0.88,
+  /** A rectangle split out of touching things is saved without a look if it's at least this share of the page. */
+  PEEL_SURE: 0.12,
+  /** Other pieces split off are kept only if at least this share of the biggest piece. */
+  PEEL_KEEP: 0.5,
   /** Brightness step (0–255) at an edge that counts as an item border. Paper grain stays well below it. */
   EDGE: 16,
   /** Colour distance from the page always counted as "item", whatever the paper's texture. */
@@ -101,12 +118,20 @@ export function findPageColour(img: Img): { rgb: [number, number, number]; sprea
 
 /** Pixels that belong to an item: far from the page colour, or on a strong edge. */
 export function itemMask(img: Img, page: [number, number, number], spread: number): Uint8Array {
+  const { colour, edges } = itemMasks(img, page, spread);
+  for (let i = 0; i < colour.length; i++) colour[i] |= edges[i];
+  return colour;
+}
+
+/** Colour mask (far from the page colour) and edge mask (strong brightness steps), kept apart. */
+export function itemMasks(img: Img, page: [number, number, number], spread: number): { colour: Uint8Array; edges: Uint8Array } {
   const { width: w, height: h, data } = img;
   const S = SETTINGS;
   const P = lab(...page);
   const limit = Math.min(S.MAX_DIST, Math.max(S.MIN_DIST, spread * 3 + 14));
   const luma = new Float32Array(w * h);
   const mask = new Uint8Array(w * h);
+  const edges = new Uint8Array(w * h);
   for (let i = 0, j = 0; i < w * h; i++, j += 4) {
     const r = data[j], g = data[j + 1], b = data[j + 2];
     luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -118,10 +143,10 @@ export function itemMask(img: Img, page: [number, number, number], spread: numbe
       const i = y * w + x;
       const gx = luma[i - w + 1] + 2 * luma[i + 1] + luma[i + w + 1] - luma[i - w - 1] - 2 * luma[i - 1] - luma[i + w - 1];
       const gy = luma[i + w - 1] + 2 * luma[i + w] + luma[i + w + 1] - luma[i - w - 1] - 2 * luma[i - w] - luma[i - w + 1];
-      if (Math.abs(gx) + Math.abs(gy) > S.EDGE * 4) mask[i] = 1;
+      if (Math.abs(gx) + Math.abs(gy) > S.EDGE * 4) edges[i] = 1;
     }
   }
-  return mask;
+  return { colour: mask, edges };
 }
 
 /** Count of set pixels in every (2r+1)² window, via a summed-area table. */
@@ -260,72 +285,347 @@ export function trimSides(r: RotRect, pix: Int32Array, count: number, w: number)
   return { cx: r.cx + mu * c - mv * s, cy: r.cy + mu * s + mv * c, w: u1 - u0, h: v1 - v0, angle: r.angle };
 }
 
-/** Find the items on a page. `img` is a small RGBA copy of the page photo. */
+/** Largest rectangle of 1s in a W×H grid (row by row, with a stack of column heights). */
+export function maxRect(grid: Uint8Array, W: number, H: number): { x0: number; y0: number; x1: number; y1: number; area: number } {
+  const hgt = new Int32Array(W);
+  const st = new Int32Array(W + 1);
+  let best = { x0: 0, y0: 0, x1: 0, y1: 0, area: 0 };
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) hgt[x] = grid[y * W + x] ? hgt[x] + 1 : 0;
+    let top = 0;
+    for (let x = 0; x <= W; x++) {
+      const hx = x < W ? hgt[x] : 0;
+      while (top && hgt[st[top - 1]] >= hx) {
+        const hh = hgt[st[--top]];
+        const left = top ? st[top - 1] + 1 : 0;
+        const area = hh * (x - left);
+        if (area > best.area) best = { x0: left, y0: y - hh + 1, x1: x, y1: y + 1, area };
+      }
+      st[top++] = x;
+    }
+  }
+  return best;
+}
+
+type Patch = { pix: Int32Array; count: number; xMin: number; yMin: number; xMax: number; yMax: number };
+
+/** Connected patches of a mask (4-neighbour), each with its pixels and box. */
+function patchesOf(m: Uint8Array, w: number, h: number, minCount: number): Patch[] {
+  const N = w * h;
+  const seen = new Uint8Array(N);
+  const stack = new Int32Array(N);
+  const out: Patch[] = [];
+  for (let start = 0; start < N; start++) {
+    if (!m[start] || seen[start]) continue;
+    let buf = new Int32Array(1024), count = 0, top = 0, yMin = h, yMax = -1, xMin = w, xMax = -1;
+    stack[top++] = start; seen[start] = 1;
+    while (top) {
+      const i = stack[--top];
+      const x = i % w, y = (i - x) / w;
+      if (count === buf.length) { const bigger = new Int32Array(Math.min(N, buf.length * 2)); bigger.set(buf); buf = bigger; }
+      buf[count++] = i;
+      if (y < yMin) yMin = y; if (y > yMax) yMax = y;
+      if (x < xMin) xMin = x; if (x > xMax) xMax = x;
+      if (x > 0 && m[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
+      if (x < w - 1 && m[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
+      if (y > 0 && m[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
+      if (y < h - 1 && m[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
+    }
+    if (count >= minCount) out.push({ pix: buf, count, xMin, yMin, xMax, yMax });
+  }
+  return out;
+}
+
+/** A patch with its holes filled (a photo with a pale sky is still solid), as a grid over its box. */
+function solidGrid(p: Patch, w: number): { g: Uint8Array; bw: number; bh: number; solid: number } {
+  const bw = p.xMax - p.xMin + 3, bh = p.yMax - p.yMin + 3; // one empty cell of margin all round
+  const g = new Uint8Array(bw * bh);
+  for (let k = 0; k < p.count; k++) {
+    const i = p.pix[k], x = i % w, y = (i - x) / w;
+    g[(y - p.yMin + 1) * bw + (x - p.xMin + 1)] = 1;
+  }
+  // Flood the outside from the margin; any empty cell the flood can't reach is a hole.
+  const out = new Uint8Array(bw * bh);
+  const stack = new Int32Array(bw * bh);
+  let top = 0;
+  stack[top++] = 0; out[0] = 1;
+  while (top) {
+    const i = stack[--top], x = i % bw, y = (i - x) / bw;
+    if (x > 0 && !g[i - 1] && !out[i - 1]) { out[i - 1] = 1; stack[top++] = i - 1; }
+    if (x < bw - 1 && !g[i + 1] && !out[i + 1]) { out[i + 1] = 1; stack[top++] = i + 1; }
+    if (y > 0 && !g[i - bw] && !out[i - bw]) { out[i - bw] = 1; stack[top++] = i - bw; }
+    if (y < bh - 1 && !g[i + bw] && !out[i + bw]) { out[i + bw] = 1; stack[top++] = i + bw; }
+  }
+  let solid = 0;
+  for (let i = 0; i < g.length; i++) if (!out[i]) { g[i] = 1; solid++; }
+  return { g, bw, bh, solid };
+}
+
+/**
+ * Split a shape made of several things that touch (photos in neighbouring sleeves, a photo
+ * against the table) into rectangles, biggest first, by repeatedly taking the largest solid
+ * rectangle that fits inside it. Tried straight and at the shape's own angle.
+ */
+function peel(p: Patch, w: number, angles: number[], minArea: number, minSide: number): RotRect[] {
+  const { g, bw, bh } = solidGrid(p, w);
+  const ox = p.xMin - 1, oy = p.yMin - 1; // grid cell (gx, gy) is image pixel (ox + gx, oy + gy)
+  const cx = bw / 2, cy = bh / 2;
+  let best: RotRect[] = [];
+  let bestTotal = 0;
+  for (const angle of angles) {
+    const t = (angle * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
+    // Turned grid over the shape's box: cell (u, v) sits at centre + du·(c, s) + dv·(−s, c).
+    const half = Math.ceil(Math.hypot(bw, bh) / 2);
+    const U = 2 * half;
+    const r = new Uint8Array(U * U);
+    for (let v = 0; v < U; v++) {
+      for (let u = 0; u < U; u++) {
+        const du = u + 0.5 - half, dv = v + 0.5 - half;
+        const gx = Math.floor(cx + du * c - dv * s), gy = Math.floor(cy + du * s + dv * c);
+        if (gx >= 0 && gy >= 0 && gx < bw && gy < bh && g[gy * bw + gx]) r[v * U + u] = 1;
+      }
+    }
+    const rects: RotRect[] = [];
+    let total = 0;
+    for (let n = 0; n < 8; n++) {
+      const m = maxRect(r, U, U);
+      const rw = m.x1 - m.x0, rh = m.y1 - m.y0;
+      if (m.area < minArea || Math.min(rw, rh) < minSide) break;
+      const mu = (m.x0 + m.x1) / 2 - half, mv = (m.y0 + m.y1) / 2 - half;
+      rects.push({ cx: ox + cx + mu * c - mv * s, cy: oy + cy + mu * s + mv * c, w: rw, h: rh, angle });
+      total += m.area;
+      // Take it out (with a one-cell edge) and look for the next one.
+      for (let v = Math.max(0, m.y0 - 1); v < Math.min(U, m.y1 + 1); v++) {
+        for (let u = Math.max(0, m.x0 - 1); u < Math.min(U, m.x1 + 1); u++) r[v * U + u] = 0;
+      }
+    }
+    // Prefer the angle whose biggest rectangle is biggest, then the one that covers most.
+    const first = rects.length ? rects[0].w * rects[0].h : 0;
+    const firstBest = best.length ? best[0].w * best[0].h : 0;
+    if (first > firstBest * 1.02 || (first >= firstBest * 0.98 && total > bestTotal)) { best = rects; bestTotal = total; }
+  }
+  return best;
+}
+
+/** Colours the page might be: the commonest smooth colours (paper is smooth; photos and stone aren't). */
+export function pageCandidates(img: Img, max = 3): { rgb: [number, number, number]; spread: number }[] {
+  const { width: w, height: h, data } = img;
+  const ring = Math.max(1, Math.round(Math.min(w, h) * 0.06));
+  const bins = new Float64Array(512);
+  const sums = new Float64Array(512 * 3);
+  const L = (i: number) => 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  let n = 0;
+  for (let y = ring; y < h - ring; y++) {
+    for (let x = ring; x < w - ring; x++) {
+      const i = y * w + x;
+      if (Math.abs(L(i + 1) - L(i - 1)) + Math.abs(L(i + w) - L(i - w)) > 14) continue;
+      const j = i * 4;
+      const bin = ((data[j] >> 5) << 6) | ((data[j + 1] >> 5) << 3) | (data[j + 2] >> 5);
+      bins[bin]++; sums[bin * 3] += data[j]; sums[bin * 3 + 1] += data[j + 1]; sums[bin * 3 + 2] += data[j + 2];
+      n++;
+    }
+  }
+  const order = [...bins.keys()].sort((a, b) => bins[b] - bins[a]);
+  const out: { rgb: [number, number, number]; spread: number }[] = [];
+  for (const b of order) {
+    if (out.length >= max || bins[b] < n * 0.03) break;
+    const rgb: [number, number, number] = [sums[b * 3] / bins[b], sums[b * 3 + 1] / bins[b], sums[b * 3 + 2] / bins[b]];
+    const P = lab(...rgb);
+    const ds: number[] = [];
+    for (let j = 0; j < data.length; j += 12) {
+      const q = lab(data[j], data[j + 1], data[j + 2]);
+      const d = Math.hypot(q[0] - P[0], q[1] - P[1], q[2] - P[2]);
+      if (d < 40) ds.push(d);
+    }
+    ds.sort((a, b) => a - b);
+    out.push({ rgb, spread: ds.length ? ds[Math.floor(ds.length / 2)] : 0 });
+  }
+  if (!out.length) out.push(findPageColour(img));
+  return out;
+}
+
+/** Find the items on a page, trying the likeliest page colours and keeping the clearest result. */
 export function detectItems(img: Img): Detection {
+  let best: { d: Detection; score: number } | null = null;
+  for (const c of pageCandidates(img)) {
+    const d = detectWith(img, c.rgb, c.spread);
+    const score = d.items.reduce((s, f) => s + f.w * f.h * (f.partial ? 0.1 : f.sure ? 1 : 0.5), 0);
+    if (!best || score > best.score) best = { d, score };
+  }
+  return best!.d;
+}
+
+/**
+ * Pixels on long, straight, level or upright lines in an edge mask (allowing small breaks and a
+ * slight slope), widened by a pixel each side. These are the sides of photos and cards.
+ */
+export function straightLines(edges: Uint8Array, w: number, h: number, minLen: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  const GAP = 2, OFF = 4;
+  const at = (x: number, y: number) => (x >= 0 && y >= 0 && x < w && y < h ? edges[y * w + x] : 0);
+  // A real side has calm on at least one side of it; texture (stone, carpet) is busy on both.
+  // Beyond the frame counts as busy: nothing is known there.
+  const seen = (x: number, y: number) => (x >= 0 && y >= 0 && x < w && y < h ? edges[y * w + x] : 1);
+  const calmBeside = (a: number, b: number, fixed: number, level: boolean) => {
+    let n1 = 0, n2 = 0;
+    for (let k = a; k <= b; k++) {
+      n1 += level ? seen(k, fixed - OFF) : seen(fixed - OFF, k);
+      n2 += level ? seen(k, fixed + OFF) : seen(fixed + OFF, k);
+    }
+    return Math.min(n1, n2) < (b - a + 1) * 0.35;
+  };
+  // Level lines: walk each row, looking at it and the rows either side.
+  for (let y = 0; y < h; y++) {
+    let start = -1, last = -1;
+    for (let x = 0; x <= w; x++) {
+      const on = x < w && (at(x, y) || at(x, y - 1) || at(x, y + 1));
+      if (on) { if (start < 0) start = x; last = x; }
+      if (start >= 0 && (x === w || (!on && x - last > GAP))) {
+        if (last - start + 1 >= minLen && calmBeside(start, last, y, true)) for (let k = start; k <= last; k++) for (let d = -1; d <= 1; d++) if (y + d >= 0 && y + d < h) out[(y + d) * w + k] = 1;
+        start = -1;
+      }
+    }
+  }
+  // Upright lines: the same down each column.
+  for (let x = 0; x < w; x++) {
+    let start = -1, last = -1;
+    for (let y = 0; y <= h; y++) {
+      const on = y < h && (at(x, y) || at(x - 1, y) || at(x + 1, y));
+      if (on) { if (start < 0) start = y; last = y; }
+      if (start >= 0 && (y === h || (!on && y - last > GAP))) {
+        if (last - start + 1 >= minLen && calmBeside(start, last, x, false)) for (let k = start; k <= last; k++) for (let d = -1; d <= 1; d++) if (x + d >= 0 && x + d < w) out[k * w + x + d] = 1;
+        start = -1;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Wipe out busy surfaces running off the edge of the frame: a stone or wood table, carpet, a
+ * patterned tablecloth. They're all texture and no colour of their own, which photos rarely are,
+ * and a photo pressed right up against one would otherwise merge into it.
+ */
+export function ignoreSurface(colour: Uint8Array, edges: Uint8Array, w: number, h: number): void {
+  const S = SETTINGS;
+  const r = Math.max(2, Math.round(Math.min(w, h) * S.SURFACE_R));
+  const e = windowSums(edges, w, h, r), c = windowSums(colour, w, h, r);
+  const busy = new Uint8Array(w * h);
+  for (let i = 0; i < busy.length; i++) {
+    busy[i] = e.sum[i] > e.size[i] * S.SURFACE_EDGES && c.sum[i] < c.size[i] * S.SURFACE_COLOUR ? 1 : 0;
+  }
+  // A photo's edge is a long straight line; the wiping stops there, so it can't spread into a
+  // photo's own trees or sky.
+  const lines = straightLines(edges, w, h, Math.round(Math.min(w, h) * S.LINE_MIN));
+  for (let i = 0; i < busy.length; i++) if (lines[i]) busy[i] = 0;
+  const m = 6; // "runs off the edge": within a few pixels of it
+  for (const p of patchesOf(busy, w, h, w * h * 0.02)) {
+    if (!(p.xMin <= m || p.yMin <= m || p.xMax >= w - 1 - m || p.yMax >= h - 1 - m)) continue;
+    for (let k = 0; k < p.count; k++) { colour[p.pix[k]] = 0; edges[p.pix[k]] = 0; }
+  }
+}
+
+/** Solid shapes for the things on the page: mask, outlines filled in, thin bridges cut. */
+export function itemShapes(img: Img, page: [number, number, number], spread: number): { m: Uint8Array; edges: Uint8Array } {
   const { width: w, height: h } = img;
   const S = SETTINGS;
   const N = w * h;
   const short = Math.min(w, h);
-  const { rgb, spread } = findPageColour(img);
-  let m = itemMask(img, rgb, spread);
   const rc = Math.max(1, Math.round(short * S.CLOSE_R));
   const ro = Math.max(1, Math.round(short * S.OPEN_R));
-  m = erode(dilate(m, w, h, rc), w, h, rc); // close gaps
-  m = dilate(erode(m, w, h, ro), w, h, ro); // drop specks and thin lines
+  const rcut = Math.max(1, Math.round(short * S.CUT_R));
+  // 1. Specks and pen strokes go from the colour mask; edges stay even when thin, because a
+  //    photo's outline is often all that separates a pale sky from pale paper.
+  const { colour, edges } = itemMasks(img, page, spread);
+  ignoreSurface(colour, edges, w, h);
+  let m = dilate(erode(colour, w, h, ro), w, h, ro);
+  for (let i = 0; i < N; i++) m[i] |= edges[i];
+  m = erode(dilate(m, w, h, rc), w, h, rc); // mend small breaks in outlines
 
-  // Connected patches (4-neighbour flood fill).
-  const label = new Int32Array(N);
-  const stack = new Int32Array(N);
-  const pix = new Int32Array(N);
-  const found: Found[] = [];
-  let next = 0;
-  const minX = new Int32Array(h), maxX = new Int32Array(h);
-  for (let start = 0; start < N; start++) {
-    if (!m[start] || label[start]) continue;
-    next++;
-    minX.fill(w); maxX.fill(-1);
-    let top = 0, count = 0, yMin = h, yMax = -1, xMin = w, xMax = -1;
-    stack[top++] = start; label[start] = next;
-    while (top) {
-      const i = stack[--top];
-      const x = i % w, y = (i - x) / w;
-      pix[count++] = i;
-      if (x < minX[y]) minX[y] = x; if (x > maxX[y]) maxX[y] = x;
-      if (y < yMin) yMin = y; if (y > yMax) yMax = y;
-      if (x < xMin) xMin = x; if (x > xMax) xMax = x;
-      if (x > 0 && m[i - 1] && !label[i - 1]) { label[i - 1] = next; stack[top++] = i - 1; }
-      if (x < w - 1 && m[i + 1] && !label[i + 1]) { label[i + 1] = next; stack[top++] = i + 1; }
-      if (y > 0 && m[i - w] && !label[i - w]) { label[i - w] = next; stack[top++] = i - w; }
-      if (y < h - 1 && m[i + w] && !label[i + w]) { label[i + w] = next; stack[top++] = i + w; }
+  // 2. Fill each outline in, so a photo becomes one solid shape. (Not a frame running round the
+  //    whole page, like the table showing at the edges: filling that would swallow everything.)
+  const filled = new Uint8Array(N);
+  for (const p of patchesOf(m, w, h, 1)) {
+    const sg = solidGrid(p, w);
+    if (sg.solid > N * S.MAX_AREA) { for (let k = 0; k < p.count; k++) filled[p.pix[k]] = 1; continue; }
+    for (let gy = 1; gy < sg.bh - 1; gy++) {
+      for (let gx = 1; gx < sg.bw - 1; gx++) if (sg.g[gy * sg.bw + gx]) filled[(p.yMin - 1 + gy) * w + (p.xMin - 1 + gx)] = 1;
     }
-    if (count < N * S.MIN_AREA * 0.5) continue;
-    // A patch running right round the photo is the table around the page, not an item.
-    if (xMin === 0 && yMin === 0 && xMax === w - 1 && yMax === h - 1) continue;
-    // Area with holes filled row by row (a photo with a pale sky still counts as solid).
-    let solid = 0;
+  }
+  // 3. Cut thin bridges (stray lines, a strip of page mended shut) so separate things come apart.
+  m = dilate(erode(filled, w, h, rcut), w, h, rcut);
+  return { m, edges };
+}
+
+/** Find the items on a page whose paper is `page`. `img` is a small RGBA copy of the page photo. */
+export function detectWith(img: Img, page: [number, number, number], spread: number): Detection {
+  const { width: w, height: h } = img;
+  const S = SETTINGS;
+  const N = w * h;
+  const short = Math.min(w, h);
+  const minArea = N * S.MIN_AREA, minSide = short * S.MIN_SIDE;
+  const { m, edges } = itemShapes(img, page, spread);
+  let lines: Uint8Array | null = null; // straight sides, found only if needed
+
+  const found: Found[] = [];
+  const near = 1.5; // within this many pixels of the frame counts as cut off
+  const offEdge = (r: RotRect) => corners(r).some(([x, y]) => x < near || y < near || x > w - near || y > h - near);
+  const touchesFrame = (p: Patch) => p.xMin === 0 || p.yMin === 0 || p.xMax === w - 1 || p.yMax === h - 1;
+  const take = (patch: Patch): void => {
+    const { pix, count, xMin, yMin, xMax, yMax } = patch;
+    const { solid } = solidGrid(patch, w);
+    if (solid < minArea) return;
+    const rowMin = new Int32Array(h).fill(w), rowMax = new Int32Array(h).fill(-1);
+    for (let k = 0; k < count; k++) {
+      const i = pix[k], x = i % w, y = (i - x) / w;
+      if (x < rowMin[y]) rowMin[y] = x;
+      if (x > rowMax[y]) rowMax[y] = x;
+    }
     const pts: Pt[] = [];
     for (let y = yMin; y <= yMax; y++) {
-      if (maxX[y] < 0) continue;
-      solid += maxX[y] - minX[y] + 1;
-      pts.push([minX[y], y], [maxX[y] + 1, y], [minX[y], y + 1], [maxX[y] + 1, y + 1]);
+      if (rowMax[y] < 0) return;
+      pts.push([rowMin[y], y], [rowMax[y] + 1, y], [rowMin[y], y + 1], [rowMax[y] + 1, y + 1]);
     }
-    if (solid < N * S.MIN_AREA) continue;
     let r = minAreaRect(hull(pts));
-    if (r.w * r.h > N * S.MAX_AREA) continue;
-    // Trim thin things stuck to the item's sides (a pen line, a ribbon end, tape).
     const before = r.w * r.h;
-    r = trimSides(r, pix, count, w);
-    const trimmed = 1 - (r.w * r.h) / Math.max(1, before);
-    if (Math.min(r.w, r.h) < short * S.MIN_SIDE) continue;
     const fill = Math.min(1, solid / Math.max(1, before));
-    if (fill < S.MIN_FILL) continue;
-    if (Math.abs(r.angle) < S.SNAP_DEG) {
-      // Nearly straight: use the plain box around it, so no corner is nibbled by a tiny turn.
-      const b = bboxOf(r);
-      r = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0, h: b.y1 - b.y0, angle: 0 };
+
+    if (fill >= S.SPLIT_BELOW && before <= N * S.MAX_AREA) {
+      // One clean item. Trim thin things stuck to its sides (a pen line, a ribbon end, tape).
+      r = trimSides(r, pix, count, w);
+      const trimmed = 1 - (r.w * r.h) / Math.max(1, before);
+      if (Math.min(r.w, r.h) < minSide) return;
+      if (Math.abs(r.angle) < S.SNAP_DEG) {
+        const b = bboxOf(r);
+        r = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0, h: b.y1 - b.y0, angle: 0 };
+      }
+      const partial = offEdge(r) || (xMin === 0 && yMin === 0 && xMax === w - 1 && yMax === h - 1);
+      found.push({ ...r, fill, partial, sure: !partial && fill >= S.SURE_FILL && trimmed < S.TRIM_SURE });
+      return;
     }
-    const touches = xMin === 0 || yMin === 0 || xMax === w - 1 || yMax === h - 1;
-    found.push({ ...r, fill, sure: fill >= S.SURE_FILL && !touches && trimmed < S.TRIM_SURE });
+
+    // Several things touching: take them apart, biggest rectangle first. The biggest piece is the
+    // photo being scanned; much smaller pieces stuck to it are bits of neighbouring photos or the
+    // table, so they're skipped unless they're about as big.
+    const parts = peel(patch, w, Math.abs(r.angle) < S.SNAP_DEG ? [0] : [0, r.angle], minArea, minSide);
+    const mainArea = parts.length ? parts[0].w * parts[0].h : 0;
+    for (const q0 of parts) {
+      const q = Math.abs(q0.angle) < S.SNAP_DEG ? { ...q0, angle: 0 } : q0;
+      if (q.w * q.h > N * S.MAX_AREA) return;
+      const partial = offEdge(q) || q.w * q.h < mainArea * S.PEEL_KEEP;
+      found.push({ ...q, fill: 1, partial, sure: !partial && q.w * q.h >= N * S.PEEL_SURE });
+    }
+  };
+  for (const patch of patchesOf(m, w, h, minArea * 0.5)) {
+    if (!touchesFrame(patch)) { take(patch); continue; }
+    // Runs off the frame: probably the photo being scanned joined to its neighbours in the next
+    // sleeves. Cut it along the photos' straight sides and look at the pieces one by one.
+    lines ??= straightLines(edges, w, h, Math.round(short * S.LINE_MIN));
+    const piece = new Uint8Array(N);
+    for (let k = 0; k < patch.count; k++) if (!lines[patch.pix[k]]) piece[patch.pix[k]] = 1;
+    const pieces = patchesOf(dilate(erode(piece, w, h, 1), w, h, 1), w, h, minArea * 0.5);
+    if (pieces.length <= 1) { take(patch); continue; }
+    for (const q of pieces) take(q);
   }
 
   // Something lying on top of a photo (a sticker) belongs to the photo: keep only the bigger one.
@@ -335,11 +635,19 @@ export function detectItems(img: Img): Detection {
   // Reading order: top to bottom, then left to right within a row.
   items.sort((a, b) => (Math.abs(a.cy - b.cy) < Math.min(a.h, b.h) / 2 ? a.cx - b.cx : a.cy - b.cy));
 
+  const whole = items.filter((f) => !f.partial);
   let status: Detection['status'] = 'ready';
   let why = '';
-  if (!items.length) { status = 'check'; why = 'No separate items found. Mark them, or keep the whole page.'; }
-  else if (items.some((f) => !f.sure)) { status = 'check'; why = 'Some items are an odd shape or run off the edge. Check the boxes.'; }
-  return { items, page: [Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])], status, why };
+  if (!whole.length) {
+    status = 'check';
+    why = items.length
+      ? 'Only photos cut off at the edge were found. Keep one, mark the photo, or keep the whole page.'
+      : 'No separate items found. Mark them, or keep the whole page.';
+  } else if (whole.some((f) => !f.sure)) {
+    status = 'check';
+    why = 'Some items are an odd shape or touch each other. Check the boxes.';
+  }
+  return { items, page: [Math.round(page[0]), Math.round(page[1]), Math.round(page[2])], status, why };
 }
 
 /** Move a rectangle found on the small copy into full-size photo pixels. */
