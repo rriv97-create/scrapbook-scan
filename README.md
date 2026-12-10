@@ -108,7 +108,7 @@ The tests paint sample scrapbook pages and check the results without a phone. Th
 
 ## Publishing
 
-1. Change `ios.bundleIdentifier` and `android.package` in `app.json` from `com.example.scrapbookscan` to your own.
+1. Change `ios.bundleIdentifier` and `android.package` in `app.json` (now `com.rriv97.scrapbookscan`; this is permanent once on Google Play).
 2. Add an app icon and splash (`assets/`, referenced from `app.json`).
 3. `npx eas-cli build --profile production`, then submit.
 4. Android: `ACTIVITY_RECOGNITION` is already blocked in `app.json`. expo-sensors adds it, and without the block Google Play asks for a health declaration (a lesson from the kit). The privacy answers are simple: no data collected, no data shared.

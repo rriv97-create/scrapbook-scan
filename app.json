@@ -7,11 +7,11 @@
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "ios": {
-      "bundleIdentifier": "com.example.scrapbookscan",
+      "bundleIdentifier": "com.rriv97.scrapbookscan",
       "supportsTablet": true
     },
     "android": {
-      "package": "com.example.scrapbookscan",
+      "package": "com.rriv97.scrapbookscan",
       "blockedPermissions": [
         "android.permission.ACTIVITY_RECOGNITION",
         "android.permission.RECORD_AUDIO"
